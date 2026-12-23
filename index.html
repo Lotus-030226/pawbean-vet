@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-6Ji6MnxeMPhNC4YxMQc/e9EfeTFAGvhaieRm0qtVg1U='; style-src 'sha256-6bdHmIyEPHETOY2+BTVANQW9IIELHrs8Nu7xNvLtesU='; img-src data: blob:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Pawbean 看診摘要</title>
+<link rel="icon" href="data:,">
+<style>
+body { margin: 0; padding: 16px; background: #fff6ec; color: #3b2a20; font: 16px/1.6 system-ui, sans-serif; }
+main { max-width: 640px; margin: 0 auto; }
+h1 { font-size: 22px; }
+h2 { font-size: 17px; margin: 0 0 4px; }
+section { background: #fff; border-radius: 20px; padding: 16px; margin-bottom: 12px; }
+p { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+button { width: 100%; padding: 14px; border: 0; border-radius: 14px; background: #b85a2e; color: #fff; font: inherit; font-weight: bold; }
+img { display: block; width: 100%; margin-top: 12px; }
+.hint { font-size: 13px; color: #5e4b3f; margin-bottom: 12px; }
+[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">Pawbean 看診摘要</h1>
+<noscript><p>這個頁面需要開啟 JavaScript 才能顯示摘要。</p></noscript>
+<p id="message" role="status"></p>
+<div id="content"></div>
+<p id="note" class="hint" hidden>內容由飼主在 App 記錄，僅供參考，不是診斷。資料只在這台裝置的瀏覽器解讀，不會上傳。</p>
+<button id="save" type="button" hidden>存成圖片</button>
+<p id="saveHint" class="hint" hidden>若沒有自動下載，請長按下方圖片儲存。</p>
+<img id="preview" alt="看診摘要圖片" hidden>
+</main>
+<script>
+'use strict';
+
+const MAX_FRAGMENT = 4000;
+const MAX_JSON_BYTES = 32 * 1024;
+const BAD_LINK = '這個連結的內容不完整或無法辨識。請飼主重新顯示 QR Code 再掃一次。';
+
+// Returns the bytes of a base64url text.
+function base64UrlBytes(text) {
+  if (!/^[A-Za-z0-9_-]+$/.test(text) || text.length > MAX_FRAGMENT) throw new Error('fragment');
+  const binary = atob(text.replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+}
+
+// Inflates raw DEFLATE bytes and stops at the size limit.
+async function inflate(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  const reader = stream.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let size = 0;
+  let text = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    size += value.length;
+    if (size > MAX_JSON_BYTES) {
+      await reader.cancel();
+      throw new Error('size');
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
+const isText = (v) => typeof v === 'string';
+const isDate = (v) => isText(v) && /^\d{4}-\d{2}-\d{2}$/.test(v);
+const isDoseTime = (v) => isText(v) && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v);
+const isCount = (v) => Number.isInteger(v) && v >= 0;
+const isAmount = (v) => Number.isFinite(v) && v >= 0;
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isList = (v, test) => Array.isArray(v) && v.every((item) => isObject(item) && test(item));
+const optional = (v, test) => v === undefined || test(v);
+
+const SPECIES = { cat: '貓', dog: '犬' };
+const TYPES = { meal: '餐點', weight: '體重', symptom: '症狀' };
+const STATUS = { pending: '待確認', confirmed: '已確認' };
+const known = (map, key) => isText(key) && Object.prototype.hasOwnProperty.call(map, key);
+
+const isWeight = (w) => isObject(w) && isDate(w.date) && isAmount(w.kg) && w.kg > 0;
+const isHints = (h) => isObject(h) && optional(h.weightDrop, (d) => isObject(d) && isWeight(d.high) && isWeight(d.latest))
+  && optional(h.intakeDropPercent, isCount);
+
+// Checks the fields that the page shows. See shared/schema/qr-summary.schema.json.
+function isSummary(s) {
+  return isObject(s) && s.v === 1 && isDate(s.date) && isCount(s.days) && s.days >= 1
+    && isObject(s.pet) && isText(s.pet.name) && known(SPECIES, s.pet.species)
+    && typeof s.pet.neutered === 'boolean' && optional(s.pet.birthDate, isDate)
+    && isObject(s.meals) && isCount(s.meals.count) && isAmount(s.meals.grams) && isCount(s.meals.days)
+    && isList(s.weights, isWeight)
+    && isList(s.events, (e) => isDate(e.date) && known(TYPES, e.type) && optional(e.note, isText))
+    && isList(s.vaccines, (x) => known(STATUS, x.status) && optional(x.due, isDate))
+    && optional(s.meds, (meds) => isList(meds, (m) => isText(m.name) && isCount(m.due) && isCount(m.checked)
+      && Array.isArray(m.unchecked) && m.unchecked.every(isDoseTime)))
+    && optional(s.hints, isHints)
+    && optional(s.trimmed, (t) => isObject(t) && Object.values(t).every(isCount));
+}
+
+// Returns the summary of a URL fragment. It throws for bad input.
+async function decode(fragment) {
+  const summary = JSON.parse(await inflate(base64UrlBytes(fragment)));
+  if (!isSummary(summary)) throw new Error('schema');
+  return summary;
+}
+
+const round = (value, digits) => Number(value.toFixed(digits));
+
+// Returns the titles and lines that the page and the image show.
+function view(s) {
+  const pet = [SPECIES[s.pet.species], s.pet.neutered ? '已結紮' : '未結紮'];
+  if (s.pet.birthDate) pet.push('生日 ' + s.pet.birthDate);
+
+  const meals = s.meals.count === 0
+    ? ['這段時間沒有餐點紀錄']
+    : ['餐點 ' + s.meals.count + ' 次，共 ' + round(s.meals.grams, 1) + ' 克'];
+  if (s.meals.days > 0) {
+    meals.push('有紀錄的 ' + s.meals.days + ' 天，平均每天 ' + round(s.meals.grams / s.meals.days, 1) + ' 克');
+  }
+
+  const weights = s.weights.map((w) => w.date + '　' + round(w.kg, 2) + ' kg');
+  if (s.weights.length >= 2) {
+    const change = round(s.weights[s.weights.length - 1].kg - s.weights[0].kg, 2);
+    weights.push('變化 ' + (change > 0 ? '+' : '') + change + ' kg');
+  }
+
+  const events = s.events.map((e) => [e.date, TYPES[e.type], e.note || ''].join('　').trim());
+  const vaccines = s.vaccines.map((x) => (x.due ? '預計 ' + x.due : '未訂日期') + '（' + STATUS[x.status] + '）');
+
+  const meds = [];
+  for (const m of s.meds || []) {
+    meds.push(m.name + '：已到時間 ' + m.due + ' 次，已打卡 ' + m.checked + ' 次');
+    if (m.unchecked.length) {
+      meds.push('未打卡：' + m.unchecked.map((t) => t.slice(5).replace('-', '/').replace('T', ' ')).join('、'));
+    }
+  }
+  if (meds.length) meds.push('未打卡不代表沒有餵。');
+  else meds.push(s.trimmed && s.trimmed.meds ? '用藥資料超過 QR 容量，未放入' : '沒有用藥打卡資料');
+
+  const sections = [
+    { title: '毛孩', lines: [pet.join('、')] },
+    { title: '食慾', lines: meals },
+    { title: '體重', lines: weights.length ? weights : ['沒有體重紀錄'] },
+    { title: '異常事件', lines: events.length ? events : ['沒有標為異常的紀錄'] },
+    { title: '用藥打卡', lines: meds },
+    { title: '預防針', lines: vaccines.length ? vaccines : ['沒有預防針的照護項目'] },
+  ];
+
+  const changes = [];
+  const hints = s.hints || {};
+  if (hints.weightDrop) {
+    const { high, latest } = hints.weightDrop;
+    changes.push('體重比近 90 天最高值少超過 10%（90 天為 App 設定）：' + high.date + ' ' + round(high.kg, 2) + ' kg → '
+      + latest.date + ' ' + round(latest.kg, 2) + ' kg（門檻依據 AAHA 2010）');
+  }
+  if (hints.intakeDropPercent !== undefined) {
+    changes.push('記錄的食量比之前少約 ' + hints.intakeDropPercent + '%（前 3 天比更早的 14 天）。沒記錄不代表沒吃。');
+  }
+  if (changes.length) sections.splice(1, 0, { title: '健康變化', lines: changes });
+
+  const t = s.trimmed || {};
+  const cut = [];
+  if (t.weights) cut.push('中間的體重 ' + t.weights + ' 筆未放入');
+  if (t.notes) cut.push(t.notes + ' 則備註只放前段');
+  if (t.events) cut.push('較早的異常事件 ' + t.events + ' 筆未放入');
+  if (t.vaccines) cut.push('預防針 ' + t.vaccines + ' 筆未放入');
+  if (t.times) cut.push('較早的未打卡時間 ' + t.times + ' 筆未列出');
+  if (t.meds) cut.push('用藥 ' + t.meds + ' 種未放入');
+  if (cut.length) sections.push({ title: '未完整放入', lines: [cut.join('、') + '。完整紀錄請看飼主的 App。'] });
+
+  return { title: s.pet.name + ' 近 ' + s.days + ' 天（至 ' + s.date + '）', date: s.date, sections };
+}
+
+const byId = (id) => document.getElementById(id);
+
+// Creates an element. Text goes in by textContent only.
+function element(tag, text) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+let current = null;
+let turn = 0;
+let imageUrl = null;
+
+// Shows the summary of the current URL fragment.
+async function show() {
+  const mine = ++turn;
+  const fragment = location.hash.slice(1);
+  let next = null;
+  let message = '';
+  if (!fragment) {
+    message = '這裡沒有摘要資料。請用手機掃描飼主 App 的 QR Code。';
+  } else if (typeof DecompressionStream === 'undefined') {
+    message = '這個瀏覽器版本太舊，無法解讀摘要。請更新瀏覽器後再掃一次。';
+  } else {
+    try {
+      next = view(await decode(fragment));
+    } catch (error) {
+      message = BAD_LINK;
+    }
+  }
+  if (mine !== turn) return;
+  current = next;
+  byId('message').textContent = message;
+  byId('title').textContent = next ? next.title : 'Pawbean 看診摘要';
+  byId('content').replaceChildren(...(next ? next.sections.map((part) => {
+    const box = element('section');
+    box.append(element('h2', part.title), ...part.lines.map((line) => element('p', line)));
+    return box;
+  }) : []));
+  byId('note').hidden = !next;
+  byId('save').hidden = !next;
+  byId('saveHint').hidden = true;
+  byId('preview').hidden = true;
+}
+
+// Breaks one line into rows that fit the width.
+function wrap(context, text, width) {
+  const rows = [];
+  let row = '';
+  for (const c of text) {
+    if (c === '\n' || (row && context.measureText(row + c).width > width)) {
+      rows.push(row);
+      row = c === '\n' ? '' : c;
+    } else {
+      row += c;
+    }
+  }
+  rows.push(row);
+  return rows;
+}
+
+// Draws the summary on a canvas and saves it as a PNG file.
+function saveImage() {
+  if (!current) return;
+  const width = 900;
+  const margin = 40;
+  const canvas = element('canvas');
+  const context = canvas.getContext('2d');
+  const rows = [];
+  const add = (text, size, bold, gap) => {
+    const font = (bold ? 'bold ' : '') + size + 'px system-ui, sans-serif';
+    context.font = font;
+    wrap(context, text, width - margin * 2).forEach((row, index) => {
+      rows.push({ text: row, font, height: Math.round(size * 1.5) + (index === 0 ? gap : 0) });
+    });
+  };
+  add(current.title, 36, true, 0);
+  for (const part of current.sections) {
+    add(part.title, 30, true, 28);
+    for (const line of part.lines) add(line, 26, false, 0);
+  }
+  add('內容由飼主在 Pawbean App 記錄，僅供參考，不是診斷。', 20, false, 36);
+
+  canvas.width = width;
+  canvas.height = rows.reduce((sum, row) => sum + row.height, margin * 2);
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = '#3b2a20';
+  let y = margin;
+  for (const row of rows) {
+    y += row.height;
+    context.font = row.font;
+    context.fillText(row.text, margin, y - 8);
+  }
+
+  const name = 'pawbean-summary-' + current.date + '.png';
+  canvas.toBlob((blob) => {
+    if (!blob) {
+      byId('message').textContent = '無法產生圖片，請改用截圖。';
+      return;
+    }
+    if (imageUrl) URL.revokeObjectURL(imageUrl);
+    imageUrl = URL.createObjectURL(blob);
+    const preview = byId('preview');
+    preview.src = imageUrl;
+    preview.hidden = false;
+    byId('saveHint').hidden = false;
+    const link = element('a');
+    link.href = imageUrl;
+    link.download = name;
+    link.click();
+  }, 'image/png');
+}
+
+if (typeof document !== 'undefined') {
+  byId('save').addEventListener('click', saveImage);
+  window.addEventListener('hashchange', show);
+  show();
+}
+</script>
+</body>
+</html>
