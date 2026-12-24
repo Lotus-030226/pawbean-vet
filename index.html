@@ -2,7 +2,7 @@
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-6Ji6MnxeMPhNC4YxMQc/e9EfeTFAGvhaieRm0qtVg1U='; style-src 'sha256-6bdHmIyEPHETOY2+BTVANQW9IIELHrs8Nu7xNvLtesU='; img-src data: blob:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-9j8nuWxJhHonC2GzoP6WHyvnvDH+1Ybkvd18R2hjpxY='; style-src 'sha256-6bdHmIyEPHETOY2+BTVANQW9IIELHrs8Nu7xNvLtesU='; img-src data: blob:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex">
@@ -89,6 +89,7 @@ function isSummary(s) {
     && isObject(s.pet) && isText(s.pet.name) && known(SPECIES, s.pet.species)
     && typeof s.pet.neutered === 'boolean' && optional(s.pet.birthDate, isDate)
     && isObject(s.meals) && isCount(s.meals.count) && isAmount(s.meals.grams) && isCount(s.meals.days)
+    && optional(s.meals.servingCount, isCount)
     && isList(s.weights, isWeight)
     && isList(s.events, (e) => isDate(e.date) && known(TYPES, e.type) && optional(e.note, isText))
     && isList(s.vaccines, (x) => known(STATUS, x.status) && optional(x.due, isDate))
@@ -112,9 +113,13 @@ function view(s) {
   const pet = [SPECIES[s.pet.species], s.pet.neutered ? '已結紮' : '未結紮'];
   if (s.pet.birthDate) pet.push('生日 ' + s.pet.birthDate);
 
-  const meals = s.meals.count === 0
-    ? ['這段時間沒有餐點紀錄']
-    : ['餐點 ' + s.meals.count + ' 次，共 ' + round(s.meals.grams, 1) + ' 克'];
+  // Meals in portions have no grams.
+  const portions = s.meals.servingCount || 0;
+  let total = '，共 ' + round(s.meals.grams, 1) + ' 克';
+  if (portions) {
+    total = portions === s.meals.count ? '（以份計，沒有克數）' : total + '（其中 ' + portions + ' 次以份計，未計入克數）';
+  }
+  const meals = s.meals.count === 0 ? ['這段時間沒有餐點紀錄'] : ['餐點 ' + s.meals.count + ' 次' + total];
   if (s.meals.days > 0) {
     meals.push('有紀錄的 ' + s.meals.days + ' 天，平均每天 ' + round(s.meals.grams / s.meals.days, 1) + ' 克');
   }
